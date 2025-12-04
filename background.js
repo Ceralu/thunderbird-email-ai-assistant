@@ -19,52 +19,70 @@ async function analyzeEmail(structuredData) {
   }
 }
 
+async function classifyEmail (message) {
+  try {
+    const fullMessage = await messenger.messages.getFull(message.id);
+    const { body, attachments } = findEmailParts(fullMessage.parts);
+    
+    const structuredData = {
+        headers: fullMessage.headers,
+        body: body,
+        attachments: attachments
+    };
+
+    const analysis = await analyzeEmail(structuredData);
+    
+    if (!analysis) {
+      console.log("Skipping tagging due to analysis failure for ID:", message.id);
+      return;
+    }
+
+    const { customTags } = await messenger.storage.local.get({ customTags: DEFAULTS.customTags });
+    const messageDetails = await messenger.messages.get(message.id);
+    const tagSet = new Set(messageDetails.tags || []);
+    
+    // Handle hardcoded tags
+    if (analysis.is_scam || analysis.spf_pass === false || analysis.dkim_pass === false) tagSet.add(HARDCODED_TAGS.is_scam.key);
+    if (analysis.spf_pass === false) tagSet.add(HARDCODED_TAGS.spf_fail.key);
+    if (analysis.dkim_pass === false) tagSet.add(HARDCODED_TAGS.dkim_fail.key);
+
+    // Handle dynamic custom tags
+    for (const tag of customTags) {
+      if (analysis[tag.key] === true) {
+        tagSet.add(TAG_KEY_PREFIX + tag.key);
+      }
+    }
+    tagSet.add(TAG_KEY_PREFIX + HARDCODED_TAGS.tagged);
+    console.log("Spam-Filter Extension: Analysis complete, tagging...", tagSet);
+
+    await messenger.messages.update(message.id, { tags: Array.from(tagSet) });
+  } catch (error) {
+    console.error("Error processing message ID:", message.id, error);
+  }
+}
+
+async function classifyEmails (messages) {
+  for (const message of messages.messages) {
+    classifyEmail(message);
+  }
+}
+
+messenger.menus.create({
+  id: "ai-tag",
+  title: "AI Tag",
+  visible: true,
+  contexts: ["message_list"],
+});
+
+messenger.menus.onClicked.addListener((info, tab) => {
+  classifyEmails(info.selectedMessages);
+});
+
 console.log("Spam-Filter Extension: Setting up onNewMailReceived handler");
 
 messenger.messages.onNewMailReceived.addListener(async (folder, messages) => {
   console.log("Spam-Filter Extension: New messages, yey!");
-
-  for (const message of messages.messages) {
-    try {
-      const fullMessage = await messenger.messages.getFull(message.id);
-      const { body, attachments } = findEmailParts(fullMessage.parts);
-      
-      const structuredData = {
-          headers: fullMessage.headers,
-          body: body,
-          attachments: attachments
-      };
-
-      const analysis = await analyzeEmail(structuredData);
-      
-      if (!analysis) {
-        console.log("Skipping tagging due to analysis failure for ID:", message.id);
-        continue;
-      }
-
-      const { customTags } = await messenger.storage.local.get({ customTags: DEFAULTS.customTags });
-      const messageDetails = await messenger.messages.get(message.id);
-      const tagSet = new Set(messageDetails.tags || []);
-      
-      // Handle hardcoded tags
-      if (analysis.is_scam || analysis.spf_pass === false || analysis.dkim_pass === false) tagSet.add(HARDCODED_TAGS.is_scam.key);
-      if (analysis.spf_pass === false) tagSet.add(HARDCODED_TAGS.spf_fail.key);
-      if (analysis.dkim_pass === false) tagSet.add(HARDCODED_TAGS.dkim_fail.key);
-
-      // Handle dynamic custom tags
-      for (const tag of customTags) {
-        if (analysis[tag.key] === true) {
-          tagSet.add(TAG_KEY_PREFIX + tag.key);
-        }
-      }
-      tagSet.add(TAG_KEY_PREFIX + HARDCODED_TAGS.tagged);
-      console.log("Spam-Filter Extension: Analysis complete, tagging...", tagSet);
-
-      await messenger.messages.update(message.id, { tags: Array.from(tagSet) });
-    } catch (error) {
-      console.error("Error processing message ID:", message.id, error);
-    }
-  }
+  classifyEmails(messages);
 });
 
 // Initialize
